@@ -613,7 +613,8 @@ actor WorkflowExecutor {
                 output = saved.contentVersion
             case .geometry:
                 guard let saved = before.snapshot else { throw WorkflowStateError.invalidTransition }
-                let solution: GeometrySolution
+                var request = before.geometryRequest
+                var solution: GeometrySolution
                 if let interruptedVersion = before.geometryApplySourceVersion {
                     guard interruptedVersion == saved.contentVersion, let pending = before.geometrySolution,
                           pending.sourceVersion == saved.contentVersion, pending.isApplicable else { throw WorkflowBridgeError.interruptedWrite("缺少可验证的原始矫正方案") }
@@ -622,11 +623,23 @@ actor WorkflowExecutor {
                 let roles = try await services.extract(saved)
                 try check(batchID,before,stage: stage)
                 guard roles.snapshotVersion == saved.contentVersion else { throw WorkflowStateError.staleVersion }
-                solution = try await services.analyze(roles,before.geometryRequest)
+                solution = try await services.analyze(roles,request)
+                try check(batchID,before,stage: stage)
+                if !solution.isApplicable, request.ratio == .fiveByFour {
+                    request.ratio = .adaptive
+                    solution = try await services.analyze(roles,request)
+                    if solution.isApplicable {
+                        solution.reason = ["居中 5:4 构图无法在有效背景内保留完整主体，已自动切换为自适应比例",solution.reason]
+                            .compactMap { $0 }.joined(separator: "；")
+                    }
+                }
                 }
                 try check(batchID,before,stage: stage)
                 if solution.isApplicable {
-                    try mutateTask(batchID,id) { $0.geometryApplySourceVersion = saved.contentVersion; $0.geometrySolution = solution }
+                    try mutateTask(batchID,id) {
+                        $0.geometryRequest = request
+                        $0.geometryApplySourceVersion = saved.contentVersion; $0.geometrySolution = solution
+                    }
                     try await persist(batchID)
                     let apply = services.apply
                     let applied = try await apply(saved,solution).carryingCleanup(from: saved,geometry: solution)
